@@ -361,7 +361,14 @@ const secs = ms => (ms / 1000).toFixed(2) + "초";
 // ---------- 방 연결 (큰 화면이 방장, 휴대폰은 큰 화면에 직접 연결) ----------
 // PeerJS 공개 중계 서버로 서로를 찾은 뒤 WebRTC로 직접 주고받아요. 계정이 필요 없어요.
 const ID_PREFIX = "moyeora-gameroom-v1-";
-const PEER_OPTS = window.GB_PEER_OPTS || { debug: 0 };
+// 휴대폰 데이터망(통신사망)처럼 직접 연결이 막히는 곳을 위해 계정 없이 쓸 수 있는 공개 TURN 중계도 함께 적어 둬요.
+// 하나가 안 되면 브라우저가 다른 길로 시도해요.
+const ICE = [
+  { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
+  { urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"], username: "peerjs", credential: "peerjsp" },
+  { urls: ["turn:openrelay.metered.ca:80", "turn:openrelay.metered.ca:443", "turn:openrelay.metered.ca:443?transport=tcp", "turns:openrelay.metered.ca:443"], username: "openrelayproject", credential: "openrelayproject" }
+];
+const PEER_OPTS = window.GB_PEER_OPTS || { debug: 0, config: { iceServers: ICE } };
 function throttle(fn, ms){
   let t = null, last = 0;
   return () => {
@@ -372,7 +379,7 @@ function throttle(fn, ms){
 }
 function makeRoom(myId){
   const peersCbs = [], connCbs = [];
-  const R = { myId: myId, snap: [], connected: false,
+  const R = { myId: myId, snap: [], connected: false, why: "",
     peers(){ return R.snap.map(([id, pr, at]) => ({ peer:id, by:null, kind:"viewer", guest:true, isMe:id === R.myId, sameTab:id === R.myId, presence:pr || {}, updatedAt:at || 0 })); },
     onPeers(fn){ peersCbs.push(fn); setTimeout(() => fn({ peers:R.peers() }), 0); return () => {}; },
     onConnection(fn){ connCbs.push(fn); setTimeout(() => fn(R.connected), 0); return () => {}; },
@@ -437,6 +444,7 @@ function openPlayerRoom(code){
     if(typeof Peer !== "function"){ reject(new Error("nolib")); return; }
     const hostId = ID_PREFIX + code, peer = new Peer(undefined, Object.assign({}, PEER_OPTS));
     let R = null, conn = null, mine = {}, retry = null, closed = false;
+    const setWhy = w => { if(R && R.why !== w){ R.why = w; R._emitPeers(); } };
     const send = throttle(() => { if(conn && conn.open) try{ conn.send({ t:"pr", p:mine }); }catch(err){} }, 50);
     const dial = () => {
       clearTimeout(retry);
@@ -444,10 +452,13 @@ function openPlayerRoom(code){
       if(peer.disconnected){ try{ peer.reconnect(); }catch(err){} retry = setTimeout(dial, 2000); return; }
       const c = peer.connect(hostId, { reliable:true, serialization:"json" });
       conn = c;
-      c.on("open", () => { if(conn !== c) return; R._setConn(true); send(); });
+      // 15초 안에 길이 안 열리면 직접 연결이 막힌 것으로 보고 다시 시도해요
+      const slow = setTimeout(() => { if(conn === c && !c.open){ setWhy("nodirect"); try{ c.close(); }catch(err){} if(conn === c){ conn = null; retry = setTimeout(dial, 1000); } } }, 15000);
+      c.on("open", () => { clearTimeout(slow); if(conn !== c) return; setWhy(""); R._setConn(true); send(); });
       c.on("data", d => { if(conn === c && d && d.t === "snap" && Array.isArray(d.m)){ R.snap = d.m; R._emitPeers(); } });
-      const lost = () => { if(conn !== c) return; R._setConn(false); R.snap = []; R._emitPeers(); retry = setTimeout(dial, 2500); };
-      c.on("close", lost); c.on("error", lost);
+      const lost = () => { clearTimeout(slow); if(conn !== c) return; conn = null; R._setConn(false); R.snap = []; R._emitPeers(); clearTimeout(retry); retry = setTimeout(dial, 2500); };
+      c.on("close", lost);
+      c.on("error", err => { if(err && /negotiation|ice/i.test(String(err.type || err.message))) setWhy("nodirect"); lost(); });
     };
     peer.on("open", id => {
       if(!R){
@@ -461,8 +472,9 @@ function openPlayerRoom(code){
       dial();
     });
     peer.on("error", err => {
-      if(err && err.type === "peer-unavailable"){ if(R){ R._setConn(false); clearTimeout(retry); retry = setTimeout(dial, 3000); } return; }
-      if(!R){ peer.destroy(); reject(err); }
+      if(err && err.type === "peer-unavailable"){ if(R){ setWhy("nohost"); R._setConn(false); clearTimeout(retry); retry = setTimeout(dial, 3000); } return; }
+      if(!R){ peer.destroy(); reject(err); return; }
+      if(err && /network|server-error|socket|disconnected/.test(err.type || "")) setWhy("nobroker");
     });
     peer.on("disconnected", () => { setTimeout(() => { if(!peer.destroyed && peer.disconnected) try{ peer.reconnect(); }catch(err){} }, 1500); });
   });
@@ -840,7 +852,11 @@ function playerRender(){
     P.ph = null;
     only("pwrap", "p-wait");
     $("pwtx").textContent = "큰 화면의 방을 찾는 중이에요…";
-    if(Date.now() - (P.seenAt || 0) > 5000) playerMsg(P.code + " 방을 찾지 못했어요. 큰 화면의 방 번호가 맞는지 확인해 주세요.", true);
+    const why = P.R ? P.R.why : "";
+    if(why === "nohost") playerMsg(P.code + " 방이 없어요. 큰 화면에 뜬 방 번호가 맞는지, 큰 화면이 켜져 있는지 확인해 주세요.", true);
+    else if(why === "nodirect") playerMsg("큰 화면과 직접 연결이 잘 안 돼요. 계속 다시 시도하고 있어요. 와이파이와 모바일 데이터를 바꿔 보거나, 카카오톡 안이라면 크롬·사파리로 열어 주세요.", true);
+    else if(why === "nobroker") playerMsg("연결 서버에 닿지 못했어요. 인터넷이 되는지 확인하고, 광고 차단이나 VPN을 켜 두었다면 잠시 꺼 주세요.", true);
+    else if(Date.now() - (P.seenAt || 0) > 5000) playerMsg("큰 화면과 연결하는 중이에요. 조금만 기다려 주세요…");
     return;
   }
   playerMsg("");
