@@ -334,7 +334,7 @@ body{background:transparent}
     </div>
   </div>
   <div class="band" aria-hidden="true"><div class="run" id="bandrun"></div></div>
-  <div class="wrap"><p class="muted">로그인 없이 이 주소와 방 번호만 있으면 누구나 들어올 수 있어요.</p><p class="muted credit">초성 퀴즈 단어 목록: 표준국어대사전(국립국어원)의 명사를 바탕으로 한 <a href="https://www.npmjs.com/package/korean-noun" target="_blank" rel="noopener">korean-noun</a> 목록, <a href="https://creativecommons.org/licenses/by-sa/4.0/deed.ko" target="_blank" rel="noopener">CC BY-SA 4.0</a></p></div>
+  <div class="wrap"><p class="muted">로그인 없이 이 주소와 방 번호만 있으면 누구나 들어올 수 있어요.</p><p class="muted credit">12월 16일 판 · 초성 퀴즈 단어 목록: 표준국어대사전(국립국어원)의 명사를 바탕으로 한 <a href="https://www.npmjs.com/package/korean-noun" target="_blank" rel="noopener">korean-noun</a> 목록, <a href="https://creativecommons.org/licenses/by-sa/4.0/deed.ko" target="_blank" rel="noopener">CC BY-SA 4.0</a></p></div>
 </section>
 
 <!-- 큰 화면 -->
@@ -398,6 +398,7 @@ body{background:transparent}
         <div class="animals" id="animals"></div>
         <button class="go" type="submit" style="min-height:58px;font-size:24px">들어가기</button>
       </form>
+      <p class="muted credit" style="text-align:center">12월 16일 판</p>
     </div>
     <div id="p-wait" class="hide">
       <div id="pme"></div>
@@ -779,7 +780,7 @@ function openPlayerRoom(code){
   return new Promise((resolve, reject) => {
     if(typeof Peer !== "function"){ reject(new Error("nolib")); return; }
     const hostId = ID_PREFIX + code, peer = new Peer(undefined, Object.assign({}, PEER_OPTS));
-    let R = null, conn = null, mine = {}, retry = null, closed = false;
+    let R = null, conn = null, mine = {}, retry = null, closed = false, nohost = 0;
     const setWhy = w => { if(R && R.why !== w){ R.why = w; R._emitPeers(); } };
     const send = throttle(() => { if(conn && conn.open) try{ conn.send({ t:"pr", p:mine }); }catch(err){} }, 50);
     const dial = () => {
@@ -790,7 +791,7 @@ function openPlayerRoom(code){
       conn = c;
       // 15초 안에 길이 안 열리면 직접 연결이 막힌 것으로 보고 다시 시도해요
       const slow = setTimeout(() => { if(conn === c && !c.open){ setWhy("nodirect"); try{ c.close(); }catch(err){} if(conn === c){ conn = null; retry = setTimeout(dial, 1000); } } }, 15000);
-      c.on("open", () => { clearTimeout(slow); if(conn !== c) return; setWhy(""); R._setConn(true); send(); });
+      c.on("open", () => { clearTimeout(slow); if(conn !== c) return; nohost = 0; setWhy(""); R._setConn(true); send(); });
       c.on("data", d => { if(conn === c && d && d.t === "snap" && Array.isArray(d.m)){ R.snap = d.m; R.priv = d.pv && typeof d.pv === "object" ? d.pv : null; R._emitPeers(); } });
       const lost = () => { clearTimeout(slow); if(conn !== c) return; conn = null; R._setConn(false); R.snap = []; R._emitPeers(); clearTimeout(retry); retry = setTimeout(dial, 2500); };
       c.on("close", lost);
@@ -808,7 +809,15 @@ function openPlayerRoom(code){
       dial();
     });
     peer.on("error", err => {
-      if(err && err.type === "peer-unavailable"){ if(R){ setWhy("nohost"); R._setConn(false); clearTimeout(retry); retry = setTimeout(dial, 3000); } return; }
+      if(err && err.type === "peer-unavailable"){
+        if(R){
+          setWhy("nohost"); R._setConn(false); clearTimeout(retry);
+          // 세 번 연속 못 찾으면 중계 서버와 연결을 새로 맺고 다시 찾아봐요
+          if(++nohost % 3 === 0){ try{ peer.disconnect(); }catch(e){} }
+          retry = setTimeout(dial, 3000);
+        }
+        return;
+      }
       if(!R){ peer.destroy(); reject(err); return; }
       if(err && /network|server-error|socket|disconnected/.test(err.type || "")) setWhy("nobroker");
     });
@@ -907,7 +916,7 @@ function hostNote(){
 function drawQR(code){
   const box = $("qr");
   if(!/^https?:/.test(BASE) || typeof qrcode !== "function"){ box.textContent = "방 번호로 들어와 주세요"; return; }
-  try{ const q = qrcode(0, "M"); q.addData(BASE + "#p-" + code); q.make(); box.innerHTML = q.createSvgTag({ cellSize: 6, margin: 0 }); }
+  try{ const q = qrcode(0, "M"); q.addData(BASE + "?r=" + code); q.make(); box.innerHTML = q.createSvgTag({ cellSize: 6, margin: 0 }); }
   catch(err){ box.textContent = "방 번호로 들어와 주세요"; }
 }
 function drawGames(){
@@ -1760,6 +1769,9 @@ function buildGame(g, lv, sd){
 
 if(window.GB_PEER_OPTS && window.GB_PEER_OPTS.test) window.GB_STATE = () => ({ H, P }); // 시험용
 window.addEventListener("hashchange", route);
+// QR은 "주소?r=방번호"로 열려요. 주소 뒤 #만 다르면 휴대폰 브라우저가 예전에 열어 둔 탭(옛날 판)을
+// 새로 불러오지 않고 그대로 쓰는 일이 있어서, QR 주소는 매번 새로 불러오게 ?r= 를 써요.
+{ const r = new URLSearchParams(location.search).get("r"); if(r && /^\d{4}$/.test(r)) history.replaceState(null, "", location.pathname + "#p-" + r); }
 route();
 }
 </script>
